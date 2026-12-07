@@ -22,14 +22,31 @@
  *
  *   seasonId  可选，缺省用 DEFAULT_SEASON；`--force` 不会被误当成赛季号
  *   --force   跳过「比赛日 ±2 天」窗口判断，本地手动刷新用（等价 CARDS_FORCE=1）
+ *
+ * 数据源分工（2026-12 起）：
+ *   - data.fotmob.com/stats/*    榜单数据，Node 直接 fetch，无需签名
+ *   - www.fotmob.com/api/data/*  赛程与比赛详情，被 `x-mas` 签名头门控
+ *     该签名绑定 URL，既无法在 Node 侧构造，也不能跨 URL 复用（实测 401）。
+ *     故改由 scripts/lib/fotmob-browser.mjs 以「导航页面 + 拦截页面自发请求」获取
+ *     （页面自身的请求必然带正确签名；自行在页面内 fetch 实测不稳定）。
+ *     此链路失败时降级：榜单主体仍写入，红牌停赛轮次置 null（前端显示「停赛 1 场」）。
  */
 
-import { writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { createFotmobBrowser } from './lib/fotmob-browser.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const OUT = join(HERE, '..', 'src', 'data', 'cards.json')
+
+/**
+ * 比赛红牌事件缓存。
+ * 红牌发生的轮次是历史事实、不会变化，因此按 gameId 缓存后可长期复用：
+ * 常态下每轮只新增 1~2 场需要请求，既降低耗时也规避 /api/data/* 的限流。
+ */
+const CACHE_DIR = join(HERE, 'cache')
+const CACHE_FILE = join(CACHE_DIR, 'match-card-events.json')
 
 /** FotMob 欧冠模板 id（固定） */
 const LEAGUE_ID = 42
@@ -73,36 +90,17 @@ async function fetchStat(seasonId, statName) {
     }))
 }
 
-/** 带 UA/Referer 的 JSON 抓取（红牌定位会请求大量比赛详情） */
-async function fetchJson(url) {
-  const res = await fetch(url, { headers: HEADERS })
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`)
-  return res.json()
-}
-
-/** 并发受限的 map，避免一次性打爆 FotMob */
-async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length)
-  let cursor = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const idx = cursor++
-      out[idx] = await fn(items[idx], idx)
-    }
-  })
-  await Promise.all(workers)
-  return out
-}
-
-/** 赛事赛程：已完赛场次 + 已完成的最大轮次（round 形如 "1".."8"） */
-async function fetchPlayedSchedule() {
-  const json = await fetchJson(`https://www.fotmob.com/api/data/leagues?id=${LEAGUE_ID}`)
-  const all = json?.fixtures?.allMatches ?? []
+/** 解析赛程：已完赛场次 + 已完成的最大轮次（round 形如 "1".."8"）+ 已知赛季 id 列表 */
+function parseSchedule(leaguesJson) {
+  const all = leaguesJson?.fixtures?.allMatches ?? []
   const played = all.filter((m) => m.status?.finished)
   const playedMaxRound = played.length
     ? Math.max(...played.map((m) => Number(m.round) || 0))
     : 0
-  return { played, playedMaxRound }
+  const seasonIds = (leaguesJson?.stats?.seasonStatLinks ?? [])
+    .map((s) => s.TournamentId)
+    .filter(Boolean)
+  return { played, playedMaxRound, seasonIds }
 }
 
 /**
@@ -113,9 +111,31 @@ async function fetchPlayedSchedule() {
  * 球员才需要在 MD3 停赛。两者在累计红牌数上完全一样（都是 1），
  * 必须回到比赛事件层（matchDetails）才能区分。
  *
- * 只抓红牌球员所在球队的已完赛比赛，按 gameId 去重 + 并发 4，成本可控。
+ * 只抓红牌球员所在球队的已完赛比赛，按 gameId 去重后一次性批量请求，
+ * 在页面内并发执行且只回传红牌事件（单场 290KB → 数百字节），成本可控。
  */
-async function resolveRedCardRounds(redPlayers, played) {
+/** 读取比赛红牌事件缓存（仅本赛季有效） */
+function loadCardEventCache(seasonId) {
+  try {
+    const j = JSON.parse(readFileSync(CACHE_FILE, 'utf8'))
+    if (Number(j?.seasonId) === Number(seasonId) && j?.matches) return j.matches
+  } catch {
+    /* 缓存缺失或损坏：从空开始 */
+  }
+  return {}
+}
+
+/** 写回缓存；只合并成功取到的比赛，失败项不落盘以便下次重试 */
+function saveCardEventCache(seasonId, matches) {
+  try {
+    mkdirSync(CACHE_DIR, { recursive: true })
+    writeFileSync(CACHE_FILE, JSON.stringify({ seasonId, matches }, null, 2) + '\n', 'utf8')
+  } catch (e) {
+    console.warn(`   ⚠️ 红牌事件缓存写入失败：${e.message}`)
+  }
+}
+
+async function resolveRedCardRounds(api, redPlayers, played, seasonId) {
   const info = new Map()
   if (!redPlayers.length || !played.length) return info
 
@@ -134,49 +154,72 @@ async function resolveRedCardRounds(redPlayers, played) {
 
   const tasks = [...games.entries()].map(([gameId, v]) => ({ gameId, ...v }))
 
-  await mapLimit(tasks, 4, async ({ gameId, round, players }) => {
-    let detail
-    try {
-      detail = await fetchJson(`https://www.fotmob.com/api/data/matchDetails?matchId=${gameId}`)
-    } catch (e) {
-      console.warn(`   ⚠️ 比赛 ${gameId} 详情抓取失败：${e.message}`)
-      return
+  // 命中缓存的历史比赛不再请求，只抓新增的
+  const cache = loadCardEventCache(seasonId)
+  const byId = new Map(played.map((m) => [String(m.id), m]))
+  const cachedCount = tasks.filter((t) => cache[t.gameId]).length
+  const missing = tasks
+    .filter((t) => !cache[t.gameId])
+    .map((t) => ({ matchId: t.gameId, pageUrl: byId.get(String(t.gameId))?.pageUrl }))
+    .filter((t) => t.pageUrl)
+
+  if (missing.length) {
+    console.log(
+      `   红牌事件：命中缓存 ${cachedCount} 场，需导航抓取 ${missing.length} 场`,
+    )
+    const fetched = await api.fetchMatchCardEvents(missing, { gapMs: 600 })
+
+    let okCount = 0
+    const failed = []
+    for (const [id, res] of Object.entries(fetched)) {
+      if (res?.ok) {
+        cache[id] = res.events
+        okCount++
+      } else {
+        failed.push(`${id}(${res?.status ?? '?'})`)
+      }
     }
-    const events = detail?.content?.matchFacts?.events?.events ?? []
+    if (failed.length) {
+      const head = failed.slice(0, 5).join(', ')
+      console.warn(
+        `   ⚠️ ${failed.length} 场详情获取失败：${head}${failed.length > 5 ? ' …' : ''}`,
+      )
+    }
+    if (okCount) saveCardEventCache(seasonId, cache)
+  } else {
+    console.log(`   红牌事件：全部命中缓存（${tasks.length} 场）`)
+  }
+
+  for (const { gameId, round, players } of tasks) {
+    const events = cache[gameId]
+    if (!events) {
+      console.warn(`   ⚠️ 比赛 ${gameId} 无红牌事件数据，该场轮次无法定位`)
+      continue
+    }
     for (const e of events) {
       // 直接红牌 Red / 两黄变红 YellowRed 都判停赛一场
-      if (e.card !== 'Red' && e.card !== 'YellowRed') continue
       if (!players.has(e.playerId)) continue
       // 同一球员若多次吃红，保留最早一次
       const prev = info.get(e.playerId)
       if (prev && prev.matchday <= round) continue
       info.set(e.playerId, {
         matchday: round,
-        minute: e.time ?? null,
-        reason: e.cardReason?.defaultText ?? null,
+        minute: e.minute,
+        reason: e.reason,
         secondYellow: e.card === 'YellowRed',
       })
     }
-  })
+  }
 
   return info
 }
 
-/** 探测赛季 id 是否有效（避免把 404 HTML 当 JSON 解析） */
-async function assertSeason(seasonId) {
-  try {
-    const res = await fetch(`https://www.fotmob.com/api/data/leagues?id=${LEAGUE_ID}`, {
-      headers: HEADERS,
-    })
-    if (!res.ok) return
-    const json = await res.json()
-    const ids = (json?.stats?.seasonStatLinks ?? []).map((s) => s.TournamentId).filter(Boolean)
-    if (ids.length && !ids.includes(seasonId)) {
-      console.warn(`⚠️  赛季 ${seasonId} 不在 FotMob 已知列表：${ids.join(', ')}`)
-      console.warn(`   最新可用赛季：${ids[0]}`)
-    }
-  } catch {
-    // 探测失败不阻断，交给后续抓取报错
+/** 校验赛季 id：不在 FotMob 已知列表时告警（不阻断） */
+function assertSeasonIds(ids, seasonId) {
+  if (!ids.length) return
+  if (!ids.includes(seasonId)) {
+    console.warn(`⚠️  赛季 ${seasonId} 不在 FotMob 已知列表：${ids.join(', ')}`)
+    console.warn(`   最新可用赛季：${ids[0]}`)
   }
 }
 
@@ -257,7 +300,6 @@ try {
     process.exit(0)
   }
 
-  await assertSeason(seasonId)
   const [yellowPlayers, redPlayers, yellowTeams, redTeams] = await Promise.all([
     fetchStat(seasonId, 'yellow_card'),
     fetchStat(seasonId, 'red_card'),
@@ -271,11 +313,28 @@ try {
     ...[...yellowPlayers, ...redPlayers].map((p) => p.appearances),
   )
 
-  // 红牌停赛推算：需要「红牌发生在第几轮」，故回到比赛事件层定位
+  // 红牌停赛推算：需要「红牌发生在第几轮」，故回到比赛事件层定位。
+  // 该链路依赖 /api/data/*（x-mas 签名，走浏览器桥）；失败时降级，不阻断榜单产出。
   const topReds = redPlayers.slice(0, TOP_N)
-  const { played, playedMaxRound } = await fetchPlayedSchedule()
+  let played = []
+  let playedMaxRound = 0
+  let redInfo = new Map()
+  let api = null
+  try {
+    api = await createFotmobBrowser()
+    const sched = parseSchedule(api.leagues)
+    played = sched.played
+    playedMaxRound = sched.playedMaxRound
+    assertSeasonIds(sched.seasonIds, seasonId)
+    redInfo = await resolveRedCardRounds(api, topReds, played, seasonId)
+  } catch (e) {
+    console.warn(`⚠️  赛程 / 红牌轮次获取失败，降级为「轮次未知」：${e.message}`)
+    console.warn('   → 榜单主体照常写入，banMatchday 置 null（前端显示「停赛 1 场」）')
+  } finally {
+    if (api) await api.close()
+  }
+
   const roundsCovered = Math.max(maxApps, playedMaxRound)
-  const redInfo = await resolveRedCardRounds(topReds, played)
 
   /**
    * 红牌停赛一场，执行完毕即可出场：

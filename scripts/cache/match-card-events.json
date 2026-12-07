@@ -1,0 +1,126 @@
+{
+  "seasonId": 47760,
+  "matches": {
+    "6106238": [],
+    "6106240": [
+      {
+        "playerId": 917774,
+        "card": "Red",
+        "minute": 87,
+        "reason": "Professional foul"
+      }
+    ],
+    "6106242": [],
+    "6106246": [],
+    "6106251": [],
+    "6106252": [
+      {
+        "playerId": 805451,
+        "card": "YellowRed",
+        "minute": 68,
+        "reason": null
+      }
+    ],
+    "6106253": [],
+    "6106257": [],
+    "6106260": [],
+    "6106266": [],
+    "6106267": [
+      {
+        "playerId": 1358581,
+        "card": "Red",
+        "minute": 74,
+        "reason": "Professional foul"
+      }
+    ],
+    "6106269": [
+      {
+        "playerId": 1110550,
+        "card": "Red",
+        "minute": 90,
+        "reason": "Professional foul"
+      }
+    ],
+    "6106279": [
+      {
+        "playerId": 465960,
+        "card": "YellowRed",
+        "minute": 90,
+        "reason": "Foul"
+      }
+    ],
+    "6106285": [],
+    "6106291": [
+      {
+        "playerId": 863098,
+        "card": "YellowRed",
+        "minute": 90,
+        "reason": "Foul"
+      }
+    ],
+    "6106293": [],
+    "6106306": [],
+    "6106310": [],
+    "6106311": [
+      {
+        "playerId": 1426809,
+        "card": "Red",
+        "minute": 56,
+        "reason": "Violent conduct"
+      }
+    ],
+    "6106312": [],
+    "6106316": [],
+    "6106333": [],
+    "6106337": [],
+    "6106389": [],
+    "6106391": [],
+    "6106392": [
+      {
+        "playerId": 1405567,
+        "card": "Red",
+        "minute": 49,
+        "reason": "Foul"
+      }
+    ],
+    "6106397": [
+      {
+        "playerId": 950199,
+        "card": "Red",
+        "minute": 64,
+        "reason": "Serious foul play"
+      }
+    ],
+    "6106400": [],
+    "6106401": [
+      {
+        "playerId": 725695,
+        "card": "Red",
+        "minute": 90,
+        "reason": "Abusive language"
+      }
+    ],
+    "6106404": [],
+    "6106410": [],
+    "6106412": [],
+    "6106417": [
+      {
+        "playerId": 1029063,
+        "card": "YellowRed",
+        "minute": 74,
+        "reason": null
+      }
+    ],
+    "6106420": [
+      {
+        "playerId": 1337091,
+        "card": "Red",
+        "minute": 77,
+        "reason": null
+      }
+    ],
+    "6106421": [],
+    "6106422": [],
+    "6106424": []
+  }
+}
